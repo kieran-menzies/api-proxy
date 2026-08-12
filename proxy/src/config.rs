@@ -101,6 +101,32 @@ pub struct ClientConfig {
 
 #[derive(Debug, Clone, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct ControlPlaneConfig {
+    pub url: String,
+    pub proxy_id: String,
+    /// Environment variable holding the per-proxy enrolment token.
+    pub enrol_token_env: String,
+    /// Audit records buffered before the proxy fails closed (section 6.5).
+    #[serde(default = "default_queue")]
+    pub audit_queue_capacity: usize,
+    #[serde(default = "default_batch")]
+    pub audit_batch_size: usize,
+    #[serde(default = "default_flush_ms")]
+    pub audit_flush_interval_ms: u64,
+}
+
+fn default_queue() -> usize {
+    10_000
+}
+fn default_batch() -> usize {
+    200
+}
+fn default_flush_ms() -> u64 {
+    2_000
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct ListenConfig {
     /// Where workload traffic arrives. Treated as hostile.
     pub data: String,
@@ -119,8 +145,19 @@ pub struct Config {
     pub clients: Vec<ClientConfig>,
     /// Environment variable holding the HMAC key used for credential fingerprints.
     pub fingerprint_key_env: String,
-    /// Path to the policy file. In cloud deployment this is a signed bundle.
-    pub policy_path: String,
+    /// Path to the signed policy bundle, for deployments without a control plane.
+    /// Mutually exclusive with `controlPlane`.
+    ///
+    /// There is deliberately no option to load an *unsigned* policy: a flag like
+    /// `allowUnsignedPolicy` would end up set in production. For local development, sign
+    /// a policy with `api-proxy-control sign`.
+    pub policy_bundle_path: Option<String>,
+    /// Fetch policy from, and ship audit to, a control plane. Mutually exclusive with
+    /// `policyBundlePath`.
+    pub control_plane: Option<ControlPlaneConfig>,
+    /// The control plane's Ed25519 public key, hex encoded. Not a secret, so it lives in
+    /// config rather than the environment.
+    pub policy_public_key_hex: String,
     /// Where audit records go. `-` means stdout.
     #[serde(default = "default_audit")]
     pub audit_path: String,
@@ -162,6 +199,26 @@ impl Config {
         // Resolve the auth scheme now so a malformed auth block fails at startup rather
         // than on the first request.
         self.upstream.auth.scheme()?;
+        // Same for the verification key: a malformed key must fail here, not when the
+        // first bundle arrives.
+        proxy_bundle::verifying_key_from_hex(&self.policy_public_key_hex)
+            .map_err(|_| ConfigError::Invalid("policyPublicKeyHex is not a valid Ed25519 public key".into()))?;
+
+        // Exactly one policy source. Two would leave which one wins to chance; none
+        // leaves the proxy with nothing to verify.
+        match (&self.policy_bundle_path, &self.control_plane) {
+            (Some(_), Some(_)) => {
+                return Err(ConfigError::Invalid(
+                    "set either policyBundlePath or controlPlane, not both".into(),
+                ))
+            }
+            (None, None) => {
+                return Err(ConfigError::Invalid(
+                    "one of policyBundlePath or controlPlane is required".into(),
+                ))
+            }
+            _ => {}
+        }
         if self.clients.is_empty() {
             return Err(ConfigError::Invalid(
                 "at least one client must be configured; a proxy with no clients cannot \
@@ -240,12 +297,25 @@ clients:
   - tokenId: t-ci-agent
     tokenSha256: "8ba9c4b0dbe6b1e77e3b0f1a9e0d3a7a6a0e0e4f1c2d3b4a5968778695a4b3c2"
 fingerprintKeyEnv: FINGERPRINT_KEY
-policyPath: /etc/proxy/policy.yaml
+policyBundlePath: /etc/proxy/policy.bundle.json
+policyPublicKeyHex: "PUBKEY_PLACEHOLDER"
 "#;
+
+    /// Config text with a real public key substituted in.
+    fn config_text() -> String {
+        let (_, vk) = proxy_bundle::generate_keypair();
+        CONFIG.replace("PUBKEY_PLACEHOLDER", &hex::encode(vk.to_bytes()))
+    }
+
+    #[test]
+    fn malformed_verification_key_is_rejected_at_load() {
+        let bad = CONFIG.replace("PUBKEY_PLACEHOLDER", "not-a-key");
+        assert!(Config::from_yaml(&bad).is_err());
+    }
 
     #[test]
     fn config_parses() {
-        let c = Config::from_yaml(CONFIG).unwrap();
+        let c = Config::from_yaml(&config_text()).unwrap();
         assert_eq!(c.tenant, "tenant-a");
         assert_eq!(c.upstream.auth.scheme().unwrap(), AuthScheme::Bearer);
         assert_eq!(c.upstream.timeout_ms, 5000);
@@ -254,16 +324,16 @@ policyPath: /etc/proxy/policy.yaml
 
     #[test]
     fn plaintext_upstream_is_rejected_except_for_localhost() {
-        let bad = CONFIG.replace("https://api.github.com", "http://api.github.com");
+        let bad = config_text().replace("https://api.github.com", "http://api.github.com");
         assert!(Config::from_yaml(&bad).is_err());
 
-        let ok = CONFIG.replace("https://api.github.com", "http://127.0.0.1:9999");
+        let ok = config_text().replace("https://api.github.com", "http://127.0.0.1:9999");
         assert!(Config::from_yaml(&ok).is_ok());
     }
 
     #[test]
     fn config_with_no_clients_is_rejected() {
-        let bad = CONFIG.replace(
+        let bad = config_text().replace(
             "clients:\n  - tokenId: t-ci-agent\n    tokenSha256: \"8ba9c4b0dbe6b1e77e3b0f1a9e0d3a7a6a0e0e4f1c2d3b4a5968778695a4b3c2\"",
             "clients: []",
         );
@@ -272,7 +342,7 @@ policyPath: /etc/proxy/policy.yaml
 
     #[test]
     fn malformed_token_hash_is_rejected() {
-        let bad = CONFIG.replace(
+        let bad = config_text().replace(
             "8ba9c4b0dbe6b1e77e3b0f1a9e0d3a7a6a0e0e4f1c2d3b4a5968778695a4b3c2",
             "tooshort",
         );
@@ -281,7 +351,7 @@ policyPath: /etc/proxy/policy.yaml
 
     #[test]
     fn unknown_config_fields_are_rejected() {
-        let bad = format!("{CONFIG}\nunexpectedKey: true\n");
+        let bad = format!("{}\nunexpectedKey: true\n", config_text());
         assert!(Config::from_yaml(&bad).is_err());
     }
 

@@ -124,6 +124,7 @@ fn client_error(status: StatusCode, decision_id: &str) -> Response<Body> {
             StatusCode::BAD_REQUEST => "request rejected",
             StatusCode::PAYLOAD_TOO_LARGE => "request too large",
             StatusCode::TOO_MANY_REQUESTS => "rate limit exceeded",
+            StatusCode::SERVICE_UNAVAILABLE => "proxy temporarily unable to serve",
             _ => "request failed",
         },
         "decisionId": decision_id,
@@ -284,9 +285,13 @@ pub async fn handle(State(state): State<Arc<ProxyState>>, req: Request<Body>) ->
         ev.deny_reason = Some(deny_reason_str(r));
     }
 
-    // Learning observes everything that reaches policy, including denials: a denied path
-    // is exactly what a reviewer needs to see when deciding whether policy is too tight.
-    if matches!(state.policy.metadata.mode, Mode::Learn | Mode::DryRun) {
+    // Learning observes only what policy does not yet permit — that is, would-be
+    // denials. Requests that were *deliberately* denied by a deny rule are excluded:
+    // proposing a rule to undo a deny rule the operator wrote on purpose would be
+    // actively harmful. Already-permitted requests need no proposal either.
+    if decision.outcome == Outcome::WouldDeny
+        && matches!(state.policy.metadata.mode, Mode::Learn | Mode::DryRun)
+    {
         if let Ok(mut l) = state.learner.lock() {
             l.observe(Observation {
                 method: canonical.method.clone(),
@@ -329,7 +334,20 @@ pub async fn handle(State(state): State<Arc<ProxyState>>, req: Request<Body>) ->
         Outcome::Deny => unreachable!("denials returned above"),
     };
 
-    // 6. Build the upstream request from the canonical form and inject the credential.
+    // 6. Refuse before contacting the upstream if the decision cannot be recorded.
+    //    Checked here rather than after the call: failing afterwards would leave a real
+    //    side effect at the upstream with no audit record of it (section 6.5).
+    if !state.auditor.can_accept() {
+        ev.decision = DecisionOutcome::Deny;
+        ev.deny_reason = Some(
+            "audit backlog: refusing to serve traffic that cannot be recorded".into(),
+        );
+        ev.latency_ms = started.elapsed().as_millis() as u64;
+        emit(&state, &ev);
+        return client_error(StatusCode::SERVICE_UNAVAILABLE, &decision_id);
+    }
+
+    // 7. Build the upstream request from the canonical form and inject the credential.
     let mut out_headers: Vec<(String, String)> = canonical
         .headers
         .iter()
@@ -385,7 +403,7 @@ pub async fn handle(State(state): State<Arc<ProxyState>>, req: Request<Body>) ->
         .filter(|(k, _)| !RESPONSE_STRIP.contains(&k.as_str()))
         .collect();
 
-    // 7. Read the response under a cap.
+    // 8. Read the response under a cap.
     let mut body_out: Vec<u8> = Vec::new();
     let mut truncated = false;
     let mut resp = upstream;
@@ -408,7 +426,7 @@ pub async fn handle(State(state): State<Arc<ProxyState>>, req: Request<Body>) ->
         }
     }
 
-    // 8. Filter the response. An upstream returning credential material to a constrained
+    // 9. Filter the response. An upstream returning credential material to a constrained
     // agent hands it exactly what the platform exists to withhold (section 6.4).
     let (redacted, found_own) = state.broker.redact(&body_out);
     let mut body_out = redacted;

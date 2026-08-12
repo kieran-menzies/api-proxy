@@ -59,9 +59,61 @@ async fn main() -> anyhow::Result<()> {
         );
     }
 
-    let policy_text = std::fs::read_to_string(&config.policy_path)
-        .map_err(|e| anyhow::anyhow!("cannot read policy {}: {e}", config.policy_path))?;
-    let policy = Policy::from_yaml(&policy_text)?;
+    // A client for control plane traffic, separate from the upstream egress client.
+    let cp_http = reqwest::Client::builder()
+        .timeout(std::time::Duration::from_secs(15))
+        .build()?;
+
+    // The enrolment token authenticates this data plane to the control plane. Read once
+    // and removed from the environment, like every other secret.
+    let enrol_token: Option<String> = match &config.control_plane {
+        Some(cp) => {
+            let t = std::env::var(&cp.enrol_token_env).map_err(|_| {
+                anyhow::anyhow!("{} is not set", cp.enrol_token_env)
+            })?;
+            std::env::remove_var(&cp.enrol_token_env);
+            Some(t)
+        }
+        None => None,
+    };
+
+    // Signed bundle only. Verification covers signature, expiry, and binding to this
+    // tenant and proxy; any failure means the process does not serve traffic (section 6.5).
+    let bundle_text = match (&config.control_plane, &config.policy_bundle_path) {
+        (Some(cp), _) => {
+            let token = enrol_token.as_deref().unwrap_or_default();
+            api_proxy::shipper::fetch_bundle(&cp_http, &cp.url, &cp.proxy_id, token)
+                .await
+                .map_err(|e| anyhow::anyhow!("cannot fetch policy bundle: {e}"))?
+        }
+        (None, Some(path)) => std::fs::read_to_string(path)
+            .map_err(|e| anyhow::anyhow!("cannot read policy bundle {path}: {e}"))?,
+        (None, None) => anyhow::bail!("no policy source configured"),
+    };
+    let bundle = proxy_bundle::SignedBundle::from_json(&bundle_text)
+        .map_err(|e| anyhow::anyhow!("policy bundle is malformed: {e}"))?;
+    let verifying = proxy_bundle::verifying_key_from_hex(&config.policy_public_key_hex)
+        .map_err(|e| anyhow::anyhow!("policyPublicKeyHex is invalid: {e}"))?;
+    let expectation = proxy_bundle::Expectation {
+        tenant: config.tenant.clone(),
+        proxy: config.proxy.clone(),
+    };
+    let policy_text = bundle
+        .verify(&verifying, &expectation, time::OffsetDateTime::now_utc())
+        .map_err(|e| anyhow::anyhow!("refusing to start: policy bundle failed verification: {e}"))?;
+
+    let policy = Policy::from_yaml(policy_text)?;
+
+    // A bundle whose declared version disagrees with the policy it carries means the two
+    // were assembled inconsistently; refuse rather than pick one to believe.
+    if bundle.payload.version != policy.metadata.version {
+        anyhow::bail!(
+            "bundle version {} does not match policy version {}",
+            bundle.payload.version,
+            policy.metadata.version
+        );
+    }
+    let bundle_not_after = bundle.payload.not_after.clone();
 
     for w in policy.lint() {
         tracing::warn!(policy_lint = true, "{w}");
@@ -70,14 +122,31 @@ async fn main() -> anyhow::Result<()> {
     let (secret, fingerprint_key) = config.take_secrets()?;
     let broker = CredentialBroker::new(config.upstream.auth.scheme()?, secret, &fingerprint_key)?;
 
-    let auditor = if config.audit_path == "-" {
-        Auditor::new(Box::new(JsonLinesSink::new(std::io::stdout())))
-    } else {
-        let file = std::fs::OpenOptions::new()
-            .create(true)
-            .append(true)
-            .open(&config.audit_path)?;
-        Auditor::new(Box::new(JsonLinesSink::new(file)))
+    let auditor = match (&config.control_plane, &enrol_token) {
+        (Some(cp), Some(token)) => {
+            let sink = api_proxy::shipper::start(
+                api_proxy::shipper::ShipperConfig {
+                    control_plane_url: cp.url.clone(),
+                    proxy_id: cp.proxy_id.clone(),
+                    enrol_token: token.clone(),
+                    queue_capacity: cp.audit_queue_capacity,
+                    batch_size: cp.audit_batch_size,
+                    flush_interval_ms: cp.audit_flush_interval_ms,
+                },
+                cp_http.clone(),
+            );
+            Auditor::new(Box::new(sink))
+        }
+        _ if config.audit_path == "-" => {
+            Auditor::new(Box::new(JsonLinesSink::new(std::io::stdout())))
+        }
+        _ => {
+            let file = std::fs::OpenOptions::new()
+                .create(true)
+                .append(true)
+                .open(&config.audit_path)?;
+            Auditor::new(Box::new(JsonLinesSink::new(file)))
+        }
     };
 
     tracing::info!(
@@ -88,6 +157,8 @@ async fn main() -> anyhow::Result<()> {
         policy_version = policy.metadata.version,
         credential = %broker.fingerprint(),
         hardened = report.all_applied(),
+        bundle_not_after = %bundle_not_after,
+        control_plane = %config.control_plane.as_ref().map(|c| c.url.clone()).unwrap_or_else(|| "none (local bundle)".into()),
         "starting data plane"
     );
 
@@ -117,9 +188,37 @@ async fn main() -> anyhow::Result<()> {
     tokio::select! {
         r = data_srv => r?,
         r = admin_srv => r?,
+        _ = bundle_expiry_watch(bundle_not_after) => {
+            tracing::error!(
+                "policy bundle has expired and no replacement arrived; shutting down rather \
+                 than serving traffic under a policy that can no longer be vouched for"
+            );
+        }
         _ = tokio::signal::ctrl_c() => tracing::info!("shutting down"),
     }
     Ok(())
+}
+
+/// Fail closed on bundle expiry (section 6.5).
+///
+/// In production the control plane pushes a refreshed bundle well before expiry, so the
+/// TTL is much longer than the refresh interval and this never fires. When it does fire,
+/// something is wrong with distribution, and continuing to serve a policy whose validity
+/// can no longer be vouched for is the worse of the two failures.
+async fn bundle_expiry_watch(not_after: String) {
+    let fmt = &time::format_description::well_known::Rfc3339;
+    let Ok(deadline) = time::OffsetDateTime::parse(&not_after, fmt) else {
+        // Unparseable timestamps are rejected during verification, so reaching here means
+        // a logic error rather than bad input. Never fire, rather than shut down wrongly.
+        std::future::pending::<()>().await;
+        unreachable!()
+    };
+    loop {
+        if time::OffsetDateTime::now_utc() > deadline {
+            return;
+        }
+        tokio::time::sleep(std::time::Duration::from_secs(30)).await;
+    }
 }
 
 async fn candidates(State(state): State<Arc<ProxyState>>) -> Json<serde_json::Value> {

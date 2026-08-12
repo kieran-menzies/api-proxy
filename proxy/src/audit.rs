@@ -169,6 +169,15 @@ pub fn verify_chain(records: &[serde_json::Value]) -> Result<String, ChainError>
 /// Where sealed records go.
 pub trait AuditSink: Send + Sync {
     fn write(&self, record: &serde_json::Value) -> std::io::Result<()>;
+
+    /// Whether another record can be accepted right now.
+    ///
+    /// Checked *before* a request is forwarded, so that a proxy which can no longer
+    /// record decisions refuses the request instead of producing an upstream side effect
+    /// that no audit record describes. Sinks that cannot back up return true.
+    fn can_accept(&self) -> bool {
+        true
+    }
 }
 
 /// JSON Lines to an arbitrary writer. Used for stdout in the POC; the cloud deployment
@@ -237,6 +246,11 @@ impl Auditor {
             chain.seal(event)
         };
         self.sink.write(&sealed)
+    }
+
+    /// See [`AuditSink::can_accept`].
+    pub fn can_accept(&self) -> bool {
+        self.sink.can_accept()
     }
 
     pub fn head(&self) -> String {

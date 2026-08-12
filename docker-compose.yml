@@ -1,46 +1,84 @@
 # POC deployment (architecture doc section 13.1).
 #
-# NOT PRODUCTION. This runs a single tenant with a credential supplied from the shell
-# environment and a policy read from a local file. In the cloud deployment the credential
-# comes from KMS-wrapped storage and the policy arrives as a signed bundle from the
-# control plane (sections 7.1 and 8.2).
+# NOT PRODUCTION. Single tenant, SQLite, shared-token console auth, credential supplied
+# from the shell environment. The cloud deployment replaces these with managed Postgres
+# and row-level security, KMS-wrapped credentials, and real operator identity.
+#
+# Before starting:
+#   export CONTROL_SIGNING_KEY=$(docker run --rm api-proxy-control:dev keygen | \
+#            grep ^CONTROL_SIGNING_KEY= | cut -d= -f2)
+#   export CONTROL_ADMIN_TOKEN=$(openssl rand -hex 24)
+#   export UPSTREAM_TOKEN='<your upstream API token>'
+#   export FINGERPRINT_KEY=$(openssl rand -hex 32)
+#
+# Then provision a proxy in the console at http://127.0.0.1:8081 and put the resulting
+# proxy id, enrolment token and public key into deploy/config.example.yaml.
 
 services:
+  control:
+    build:
+      context: .
+      dockerfile: Dockerfile
+      target: control-plane
+    image: api-proxy-control:dev
+    restart: unless-stopped
+
+    ports:
+      # Console and data-plane API. Loopback only: console auth is a single shared
+      # token with no user accounts, so this must not be internet-reachable.
+      - "127.0.0.1:8081:8081"
+
+    environment:
+      CONTROL_ADMIN_TOKEN: "${CONTROL_ADMIN_TOKEN:?set CONTROL_ADMIN_TOKEN (24+ chars)}"
+      CONTROL_SIGNING_KEY: "${CONTROL_SIGNING_KEY:?run `keygen` and set CONTROL_SIGNING_KEY}"
+      RUST_LOG: "info"
+
+    volumes:
+      - control-data:/var/lib/api-proxy
+
+    read_only: true
+    user: "65532:65532"
+    security_opt: [ "no-new-privileges:true" ]
+    cap_drop: [ ALL ]
+    tmpfs:
+      - /tmp:size=16m,mode=1777
+
   proxy:
     build:
       context: .
       dockerfile: Dockerfile
+      target: data-plane
     image: api-proxy:dev
     restart: unless-stopped
+    depends_on: [ control ]
 
     ports:
       # Data plane: this is what the workload talks to.
       - "8080:8080"
-      # Admin: bound to loopback only. Candidate rules and audit chain state must not be
-      # reachable by the workload being constrained.
+      # Admin: loopback only. Candidate rules and audit chain state are not for the
+      # workload being constrained.
       - "127.0.0.1:9090:9090"
 
     environment:
       # Supplied by the operator's shell, never written into this file or the image.
       UPSTREAM_TOKEN: "${UPSTREAM_TOKEN:?set UPSTREAM_TOKEN before starting}"
       FINGERPRINT_KEY: "${FINGERPRINT_KEY:?set FINGERPRINT_KEY (32+ chars) before starting}"
+      # Issued by the control plane when the proxy is provisioned.
+      ENROL_TOKEN: "${ENROL_TOKEN:?set ENROL_TOKEN from the provisioning output}"
       RUST_LOG: "info"
 
     volumes:
       - ./deploy/config.example.yaml:/etc/api-proxy/config.yaml:ro
-      - ./deploy/policy.example.yaml:/etc/api-proxy/policy.yaml:ro
 
     # --- container hardening (CIS Docker Benchmark) ---------------------------
     read_only: true
     user: "65532:65532"
-    security_opt:
-      - no-new-privileges:true
-    cap_drop:
-      - ALL
+    security_opt: [ "no-new-privileges:true" ]
+    cap_drop: [ ALL ]
     cap_add:
-      # Permits mlockall(), which keeps credential pages out of swap (section 7.3).
-      # Without it the proxy still starts but logs that memory locking is unavailable.
-      # Drop this line if your platform forbids it and accept the documented residual risk.
+      # Permits mlockall(), keeping credential pages out of swap (section 7.3). Without
+      # it the proxy still starts but logs that memory locking is unavailable. Drop this
+      # line if your platform forbids it and accept the documented residual risk.
       - IPC_LOCK
     tmpfs:
       - /tmp:size=16m,mode=1777
@@ -54,3 +92,6 @@ services:
       resources:
         limits:
           memory: 256M
+
+volumes:
+  control-data:

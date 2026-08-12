@@ -18,12 +18,22 @@ UPSTREAM_PORT=9999
 DATA_PORT=18080
 ADMIN_PORT=19090
 
-BIN="$ROOT/proxy/target/release/api-proxy"
-[[ -x "$BIN" ]] || BIN="$ROOT/proxy/target/debug/api-proxy"
-if [[ ! -x "$BIN" ]]; then
-  echo "build first:  cd proxy && cargo build" >&2
+BIN="$ROOT/target/release/api-proxy"
+[[ -x "$BIN" ]] || BIN="$ROOT/target/debug/api-proxy"
+SIGNER="$ROOT/target/release/api-proxy-control"
+[[ -x "$SIGNER" ]] || SIGNER="$ROOT/target/debug/api-proxy-control"
+if [[ ! -x "$BIN" || ! -x "$SIGNER" ]]; then
+  echo "build first:  cargo build --workspace" >&2
   exit 1
 fi
+
+# Policy reaches the data plane only as a signed bundle; there is no unsigned path.
+# Without a control plane running, `sign` does the same job locally. Both halves of the
+# keypair come from one invocation — keygen mints a fresh key each time it is called.
+KEYGEN="$("$SIGNER" keygen)"
+CONTROL_SIGNING_KEY="$(grep '^CONTROL_SIGNING_KEY=' <<<"$KEYGEN" | cut -d= -f2)"
+PUBKEY="$(grep '^policyPublicKeyHex:' <<<"$KEYGEN" | awk '{print $2}')"
+export CONTROL_SIGNING_KEY
 
 export UPSTREAM_TOKEN="upstream-secret-do-not-leak-me"
 export FINGERPRINT_KEY="0123456789abcdef0123456789abcdef"
@@ -64,12 +74,15 @@ clients:
   - tokenId: t-agent
     tokenSha256: "$TOKEN_HASH"
 fingerprintKeyEnv: FINGERPRINT_KEY
-policyPath: $WORK/policy.yaml
+policyBundlePath: $WORK/policy.bundle.json
+policyPublicKeyHex: "$PUBKEY"
 auditPath: $WORK/audit.jsonl
 EOF
 }
 
+POLICY_VERSION=0
 write_policy() {
+  POLICY_VERSION=$((POLICY_VERSION + 1))
   cat > "$WORK/policy.yaml" <<EOF
 apiVersion: proxy.policy/v1
 kind: Policy
@@ -106,6 +119,9 @@ spec:
         pathParams: { owner: { equals: "acme-corp" } }
       action: allow
 EOF
+  sed -i "s/^  version: .*/  version: $POLICY_VERSION/" "$WORK/policy.yaml"
+  "$SIGNER" sign --policy "$WORK/policy.yaml" --tenant demo-tenant \
+    --proxy demo-proxy --version "$POLICY_VERSION" > "$WORK/policy.bundle.json"
 }
 
 start_proxy() {

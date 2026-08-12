@@ -10,3 +10,4 @@ pub mod credential;
 pub mod learn;
 pub mod policy;
 pub mod proxy;
+pub mod shipper;

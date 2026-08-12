@@ -166,6 +166,11 @@ impl Harness {
         let token_hash = hex::encode(<sha2::Sha256 as sha2::Digest>::digest(
             PROXY_TOKEN.as_bytes(),
         ));
+        // These tests exercise the request path, so the policy is supplied directly.
+        // Bundle verification is covered by the proxy-bundle crate's tests and by the
+        // startup path in `bundle_verification.rs`.
+        let (_, vk) = proxy_bundle::generate_keypair();
+        let pubkey = hex::encode(vk.to_bytes());
         let config_yaml = format!(
             r#"
 tenant: tenant-test
@@ -182,7 +187,8 @@ clients:
   - tokenId: t-agent
     tokenSha256: "{token_hash}"
 fingerprintKeyEnv: UNUSED_IN_TESTS
-policyPath: /dev/null
+policyBundlePath: /dev/null
+policyPublicKeyHex: "{pubkey}"
 "#
         );
         let config = Config::from_yaml(&config_yaml).unwrap();
