@@ -1,0 +1,67 @@
+# Example data plane configuration.
+#
+# No secrets appear here. `secretEnv`, `fingerprintKeyEnv` and `enrolTokenEnv` name
+# environment variables; the proxy reads them once at startup, wraps them for zeroisation,
+# and removes them from the process environment so they cannot be recovered from
+# /proc/self/environ.
+
+tenant: tenant-a
+proxy: github-prod
+
+listen:
+  # Workload traffic. Everything arriving here is treated as hostile.
+  data: "0.0.0.0:8080"
+  # Admin endpoints (/health, /candidates, /policy, /audit/head). Keep this off any
+  # network the workload can reach.
+  admin: "0.0.0.0:9090"
+
+upstream:
+  baseUrl: "https://api.github.com"
+  auth:
+    type: bearer          # bearer | basic | header | query-param
+    # name: X-Api-Key     # required for `header` and `query-param`
+    secretEnv: UPSTREAM_TOKEN
+  timeoutMs: 10000
+  maxRequestBytes: 1048576
+  maxResponseBytes: 1048576
+
+clients:
+  # SHA-256 of the proxy token issued to the workload. The token itself is never stored.
+  # The control plane issues one when a proxy is provisioned; to compute your own:
+  #   printf '%s' "$TOKEN" | sha256sum
+  - tokenId: t-agent
+    tokenSha256: "0000000000000000000000000000000000000000000000000000000000000000"
+
+fingerprintKeyEnv: FINGERPRINT_KEY
+
+# The control plane's Ed25519 public key. Not a secret. Printed by `provision` and shown
+# in the console when a proxy is created. The proxy refuses to start unless the policy
+# bundle verifies against this key, is unexpired, and is bound to this tenant and proxy.
+policyPublicKeyHex: "0000000000000000000000000000000000000000000000000000000000000000"
+
+# Policy source — set exactly one of `controlPlane` or `policyBundlePath`.
+#
+# With a control plane, the proxy fetches its signed bundle at startup and ships audit
+# records back. A full audit queue makes the proxy fail closed rather than serve traffic
+# it cannot record (section 6.5).
+controlPlane:
+  url: "http://control:8081"
+  proxyId: "00000000-0000-0000-0000-000000000000"
+  enrolTokenEnv: ENROL_TOKEN
+  auditQueueCapacity: 10000
+  auditBatchSize: 200
+  auditFlushIntervalMs: 2000
+
+# Standalone alternative — a signed bundle on disk, produced by:
+#   api-proxy-control sign --policy policy.yaml --tenant tenant-a \
+#     --proxy github-prod --version 1 > policy.bundle.json
+# There is deliberately no option to load an *unsigned* policy.
+#
+# policyBundlePath: /etc/api-proxy/policy.bundle.json
+
+# Audit records as JSON Lines when no control plane is configured. `-` means stdout.
+auditPath: "-"
+
+# Refuse to start when process hardening (mlock, core dumps, ptrace) cannot be fully
+# applied. Recommended in production; left false here so the POC runs anywhere.
+requireHardening: false

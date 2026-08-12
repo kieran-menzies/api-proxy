@@ -1,0 +1,110 @@
+# Example specification for the demo, shaped like the mock upstream.
+#
+# Deliberately mixes ordinary operations with credential endpoints and one path the
+# policy engine cannot express, so the import review has something to say about each.
+
+openapi: 3.0.3
+info:
+  title: Demo Platform API
+  version: "2.1"
+servers:
+  - url: http://127.0.0.1:19999
+
+components:
+  parameters:
+    Owner:
+      name: owner
+      in: path
+      required: true
+      schema:
+        type: string
+        enum: [acme-corp, globex]
+
+paths:
+  /repos/{owner}/{repo}/issues:
+    parameters:
+      - $ref: '#/components/parameters/Owner'
+    get:
+      operationId: listIssues
+      summary: List repository issues
+      tags: [issues]
+      parameters:
+        - { name: repo, in: path, required: true, schema: { type: string } }
+        - name: state
+          in: query
+          schema: { type: string, enum: [open, closed, all] }
+      security:
+        - oauth: [repo:read]
+    post:
+      operationId: createIssue
+      summary: Open an issue
+      tags: [issues]
+      parameters:
+        - { name: repo, in: path, required: true, schema: { type: string } }
+
+  /repos/{owner}/{repo}/issues/{number}:
+    parameters:
+      - $ref: '#/components/parameters/Owner'
+    get:
+      operationId: getIssue
+      tags: [issues]
+      parameters:
+        - { name: repo, in: path, required: true, schema: { type: string } }
+        - { name: number, in: path, required: true, schema: { type: integer } }
+    delete:
+      operationId: deleteIssue
+      summary: Delete an issue
+      tags: [issues]
+      parameters:
+        - { name: repo, in: path, required: true, schema: { type: string } }
+        - { name: number, in: path, required: true, schema: { type: integer } }
+
+  /users/{user_id}/profile:
+    get:
+      operationId: getUserProfile
+      tags: [users]
+      parameters:
+        - { name: user_id, in: path, required: true, schema: { type: string } }
+
+  # Credential endpoints: proposed as deny rules, never offered for approval.
+  /repos/{owner}/{repo}/actions/secrets/{secret_name}:
+    parameters:
+      - $ref: '#/components/parameters/Owner'
+    get:
+      operationId: getRepoSecret
+      tags: [actions]
+      parameters:
+        - { name: repo, in: path, required: true, schema: { type: string } }
+        - { name: secret_name, in: path, required: true, schema: { type: string } }
+    put:
+      operationId: setRepoSecret
+      tags: [actions]
+      parameters:
+        - { name: repo, in: path, required: true, schema: { type: string } }
+        - { name: secret_name, in: path, required: true, schema: { type: string } }
+
+  /user/keys:
+    get:
+      operationId: listPublicKeys
+      tags: [users]
+
+  /oauth/token:
+    post:
+      operationId: exchangeToken
+      tags: [auth]
+
+  # The policy engine cannot express two parameters in one segment; the import flags
+  # this rather than silently dropping it.
+  /files/{file_id}.{format}:
+    get:
+      operationId: downloadFile
+      tags: [files]
+      parameters:
+        - { name: file_id, in: path, required: true, schema: { type: string } }
+        - { name: format, in: path, required: true, schema: { type: string } }
+
+  /legacy/report:
+    get:
+      operationId: legacyReport
+      deprecated: true
+      tags: [reports]

@@ -1,0 +1,39 @@
+[package]
+name = "api-proxy-control"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+description = "Control plane: proxy management, policy lifecycle, audit ingestion"
+
+[dependencies]
+proxy-bundle = { path = "../bundle" }
+# Deliberate: the control plane validates and lints policy with exactly the same code
+# the data plane enforces with. A policy that passes review here cannot then fail to
+# parse in the data plane.
+api-proxy = { path = "../proxy" }
+
+tokio.workspace = true
+axum.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+serde_yaml_ng.workspace = true
+sha2.workspace = true
+hex.workspace = true
+time.workspace = true
+uuid.workspace = true
+anyhow.workspace = true
+thiserror.workspace = true
+tracing.workspace = true
+tracing-subscriber.workspace = true
+ed25519-dalek.workspace = true
+rand.workspace = true
+
+subtle = "2"
+reqwest = { version = "0.12", default-features = false, features = ["rustls-tls"] }
+rusqlite = { version = "0.32", features = ["bundled"] }
+
+[dev-dependencies]
+tokio = { version = "1", features = ["full"] }
+tempfile = "3"
+reqwest = { version = "0.12", default-features = false, features = ["rustls-tls"] }
