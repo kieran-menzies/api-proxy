@@ -1,0 +1,54 @@
+[package]
+name = "api-proxy"
+version = "0.1.0"
+edition = "2021"
+rust-version = "1.80"
+description = "Policy-enforcing API proxy for constraining autonomous workloads"
+license = "Proprietary"
+
+[dependencies]
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "signal", "sync", "time", "fs"] }
+axum = { version = "0.7", features = ["json"] }
+hyper = { version = "1", features = ["full"] }
+reqwest = { version = "0.12", default-features = false, features = ["rustls-tls", "stream"] }
+http = "1"
+bytes = "1"
+
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+serde_yaml_ng = "0.10"
+
+# Secret handling (section 7.3)
+zeroize = { version = "1", features = ["zeroize_derive"] }
+secrecy = "0.10"
+libc = "0.2"
+
+# Fingerprints and audit hash chain (sections 10.2, 10.3)
+hmac = "0.12"
+sha2 = "0.10"
+hex = "0.4"
+subtle = "2"
+
+# Canonicalisation (section 6.2)
+percent-encoding = "2"
+unicode-normalization = "0.1"
+
+uuid = { version = "1", features = ["v4", "serde"] }
+time = { version = "0.3", features = ["formatting", "macros"] }
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter", "json"] }
+anyhow = "1"
+thiserror = "2"
+regex = "1"
+
+[dev-dependencies]
+tokio = { version = "1", features = ["full", "test-util"] }
+axum = "0.7"
+tempfile = "3"
+
+[profile.release]
+opt-level = 3
+lto = true
+codegen-units = 1
+strip = true
+panic = "abort"

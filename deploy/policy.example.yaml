@@ -1,0 +1,68 @@
+# Example policy (architecture doc section 8).
+#
+# Deny-by-default: a request is permitted only by an explicit matching allow rule with no
+# matching deny rule. Deny always wins.
+#
+# Start a new proxy in `learn`, move to `dry-run` once candidate rules have been reviewed,
+# and only then to `enforce`. There is no automatic promotion: an attacker who can
+# generate traffic during a learning window would otherwise be authoring your policy.
+
+apiVersion: proxy.policy/v1
+kind: Policy
+
+metadata:
+  proxy: github-prod
+  version: 1
+  # learn | dry-run | enforce
+  mode: learn
+
+spec:
+  defaultAction: deny
+
+  subjects:
+    - id: ci-agent
+      match:
+        tokenId: t-ci-agent
+
+  rules:
+    # Deny rules are evaluated first and are enforced even in learn mode. Put the paths
+    # that must never be reachable here — anything that mints, stores, or returns
+    # credentials belongs in this list.
+    - id: never-touch-actions-secrets
+      subjects: ["*"]
+      paths:
+        - "/repos/**/actions/secrets/**"
+        - "/repos/**/actions/variables/**"
+        - "/orgs/**/actions/secrets/**"
+      action: deny
+
+    - id: read-issues
+      subjects: [ci-agent]
+      methods: [GET]
+      paths:
+        - "/repos/{owner}/{repo}/issues"
+        - "/repos/{owner}/{repo}/issues/{number}"
+      constraints:
+        pathParams:
+          # Without these the rule permits reading issues from *any* repository on the
+          # platform. Constrain the leading parameters or the rule is far wider than it
+          # looks; the proxy lints for this at startup.
+          owner: { equals: "acme-corp" }
+          repo: { in: ["service-a", "service-b"] }
+      action: allow
+
+    - id: comment-on-issues
+      subjects: [ci-agent]
+      methods: [POST]
+      paths:
+        - "/repos/{owner}/{repo}/issues/{number}/comments"
+      constraints:
+        pathParams:
+          owner: { equals: "acme-corp" }
+          repo: { in: ["service-a", "service-b"] }
+        bodySize:
+          maxBytes: 65536
+      rateLimit:
+        requests: 60
+        per: 1m
+      action: allow
