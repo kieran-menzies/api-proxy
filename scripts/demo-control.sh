@@ -70,6 +70,31 @@ say "proxy id      $PROXY_ID"
 say "client token  ${CLIENT_TOKEN:0:12}…   (the workload presents this)"
 say "enrol token   ${ENROL_TOKEN:0:12}…   (the data plane presents this)"
 
+# ------------------------------------------------- import the upstream's spec
+hr "IMPORT THE UPSTREAM'S OPENAPI SPECIFICATION"
+"$CONTROL_BIN" import-openapi --db "$WORK/control.db" \
+  --tenant demo-tenant --proxy demo-proxy \
+  --file "$ROOT/scripts/example-openapi.yaml" --add-deny \
+  > "$WORK/import.json" 2>"$WORK/import.err" \
+  || { echo "import failed:"; cat "$WORK/import.err"; exit 1; }
+
+python3 - "$WORK/import.json" <<'PY'
+import json, sys
+d = json.load(open(sys.argv[1]))
+print(f"  {d['title']} {d['specVersion']} - {d['format']} - {d['operations']} operations")
+print(f"  read {d['read']} | write {d['write']} | destructive {d['destructive']}"
+      f" | credential {d['credentialAdjacent']}")
+print()
+print(f"  {d['denyRulesAdded']} deny rule(s) added automatically for credential endpoints:")
+for p in d["suggestedDenyPaths"]:
+    print(f"    {p}")
+for w in d["warnings"]:
+    print(f"  caution: {w}")
+PY
+say ""
+say "Nothing was allowed. A specification says what the API offers, not what this"
+say "workload should be permitted to do, so only the deny rules are automatic."
+
 # ---------------------------------------------------------------- start services
 python3 "$ROOT/scripts/mock-upstream.py" "$UPSTREAM_PORT" & UPSTREAM_PID=$!
 
@@ -208,6 +233,13 @@ printf '  unapproved path          → HTTP %s\n' "$NEW_CODE"
 printf '  credential endpoint      → HTTP %s\n' "$SEC_CODE"
 
 sleep 1.5
+hr "SPECIFICATION COVERAGE"
+console "http://127.0.0.1:$CONTROL_PORT/proxies/$PROXY_ID/openapi" | extract spec | head -12 | sed 's/^/  /'
+say ""
+say "The Observed column cross-references the specification against real traffic using"
+say "the data plane's own template matcher, so a reviewer can allow what is both"
+say "declared and actually used rather than everything the API offers."
+
 hr "POLICY HISTORY"
 console "http://127.0.0.1:$CONTROL_PORT/proxies/$PROXY_ID/policy" | extract versions | head -8 | sed 's/^/  /' 
 say ""

@@ -593,6 +593,57 @@ content, rather than mutating history.
 
 ---
 
+### 8.6 Importing an API specification
+
+Most upstreams publish an OpenAPI or Swagger document. It declares every path, method and
+parameter the API offers, already expressed as `{param}` templates — the same shape this
+policy engine matches on. Importing one lets a tenant draft a ruleset immediately, without
+waiting out a learning window to discover what exists.
+
+The import is a **second source of candidates**, not a second path to permission. It feeds
+the same human approval flow as learning, and nothing is selected by default. This matters
+more than it might appear:
+
+**A specification says what the API offers, not what this workload should do.** Those are
+different questions. GitHub's specification declares roughly a thousand operations;
+importing them as allow rules would produce a proxy that permits everything while
+appearing to have a policy — the precise failure this platform exists to prevent. Any
+import UI that offers "allow all" is mis-designed.
+
+**The highest-value output is deny rules, not allow rules.** Operations whose path,
+operation id or tags indicate credentials, tokens, keys or auth configuration are
+classified as credential-adjacent, excluded from approval entirely, and proposed as deny
+rules covering every method on the path. There is no version of "read the secret" that is
+safe to permit. This is the part of an import worth automating, because it is the part
+where a specification knows something the operator might not.
+
+**Classification must not cry wolf.** A classifier that flags everything trains reviewers
+to approve without reading, which is worse than one that occasionally misses. Unambiguous
+markers (`secret`, `oauth`, `password`) are matched as substrings; ambiguous ones (`key`,
+`auth`, `session`) are matched only as whole path segments, so `/user/keys` is flagged
+while `/monkeys` and `/authors` are not.
+
+**Two silent failure modes are worth guarding explicitly.** A specification whose server
+URL carries a path prefix (`https://api.example.com/v3`) produces rules matching `/v3/...`
+against requests that arrive as `/...`; every rule then fails to match and the proxy looks
+broken for no visible reason. The import compares the specification's server prefix with
+the proxy's configured upstream URL and says so when they disagree. Separately, paths the
+policy engine cannot express — two parameters sharing a segment, as in
+`/files/{id}.{format}` — are shown and marked unusable rather than silently dropped, since
+a quietly missing rule is indistinguishable from one that was never needed.
+
+**Cross-referencing with observed traffic is what makes an import safe to act on.** Once a
+proxy has run in learning or dry-run mode, each specification operation can be matched
+against real requests using the data plane's own template matcher. A reviewer can then
+permit what is both *declared* and *actually used*, which is a far smaller and better
+justified set than either source alone.
+
+Specifications are fetched by an explicit operator action on the control plane host, not
+by the console. A web form that fetches arbitrary URLs is a server-side request forgery
+primitive available to anyone holding console credentials; the console therefore accepts a
+pasted document, and URL fetching lives in the CLI. Remote `$ref` pointers are not
+followed for the same reason.
+
 ## 9. Multi-tenancy and isolation
 
 The requirement is no cross-tenant visibility of any kind. Isolation is layered so that no single

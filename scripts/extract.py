@@ -53,6 +53,17 @@ def main():
         for m in re.findall(r"<div>(rule `[^<]*)</div>", doc):
             print(html.unescape(re.sub(r"\s+", " ", m)).strip())
 
+    elif what == "spec":
+        body = re.search(r"<tbody>(.*?)</tbody>", doc, re.S)
+        for row in re.findall(r"<tr>(.*?)</tr>", body.group(1) if body else "", re.S):
+            c = cells(row)
+            if len(c) < 5:
+                continue
+            # The path cell carries annotations in nested divs; keep just the path.
+            raw_path = re.findall(r"<td[^>]*>(.*?)</td>", row, re.S)[3]
+            path = html.unescape(re.sub(r"<div.*", "", raw_path, flags=re.S)).strip()
+            print(f"{c[1]:<12} {c[2]:<7} {path[:52]:<52} {c[4]}")
+
     elif what == "error":
         for m in re.findall(r'<div class="note bad">(.*?)</div>', doc, re.S):
             print(html.unescape(re.sub(r"\s+", " ", re.sub(r"<[^>]*>", "", m))).strip())

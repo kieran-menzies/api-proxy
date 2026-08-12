@@ -21,7 +21,11 @@ fn usage() -> ! {
 
 #[tokio::main]
 async fn main() -> anyhow::Result<()> {
+    // Logs go to stderr. With the documented `auditPath: "-"` the audit stream owns
+    // stdout, and interleaving log lines into it would corrupt the record stream that
+    // the platform's log pipeline consumes.
     tracing_subscriber::fmt()
+        .with_writer(std::io::stderr)
         .with_env_filter(
             tracing_subscriber::EnvFilter::try_from_default_env()
                 .unwrap_or_else(|_| "info".into()),

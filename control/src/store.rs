@@ -188,6 +188,20 @@ impl Store {
                 PRIMARY KEY (tenant_id, proxy_id, decision_id)
             );
 
+            -- The parsed specification, not the raw document: this is what the review
+            -- page reads, and keeping multi-megabyte source documents around to
+            -- re-derive it would cost more than re-importing when needed.
+            CREATE TABLE IF NOT EXISTS openapi_specs (
+                tenant_id   TEXT NOT NULL,
+                proxy_id    TEXT NOT NULL REFERENCES proxies(id),
+                title       TEXT NOT NULL,
+                version     TEXT NOT NULL,
+                format      TEXT NOT NULL,
+                parsed      TEXT NOT NULL,
+                imported_at TEXT NOT NULL,
+                PRIMARY KEY (proxy_id)
+            );
+
             CREATE INDEX IF NOT EXISTS audit_by_proxy
                 ON audit_events(tenant_id, proxy_id, timestamp DESC);
             "#,
@@ -637,6 +651,65 @@ impl Store {
         Ok(rows)
     }
 
+    // --- imported specifications --------------------------------------------
+
+    /// Store the parsed specification for a proxy, replacing any previous import.
+    pub fn save_spec(
+        &self,
+        scope: &TenantScope,
+        proxy_id: &str,
+        spec: &crate::openapi::Spec,
+    ) -> Result<(), StoreError> {
+        self.get_proxy(scope, proxy_id)?;
+        let parsed = serde_json::to_string(spec)
+            .map_err(|e| StoreError::Conflict(format!("could not store specification: {e}")))?;
+        self.lock().execute(
+            "INSERT OR REPLACE INTO openapi_specs
+             (tenant_id, proxy_id, title, version, format, parsed, imported_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+            params![
+                scope.tenant_id(),
+                proxy_id,
+                spec.title,
+                spec.version,
+                spec.format,
+                parsed,
+                now()
+            ],
+        )?;
+        Ok(())
+    }
+
+    /// The imported specification for a proxy, with the time it was imported.
+    pub fn get_spec(
+        &self,
+        scope: &TenantScope,
+        proxy_id: &str,
+    ) -> Result<Option<(crate::openapi::Spec, String)>, StoreError> {
+        let row: Option<(String, String)> = self
+            .lock()
+            .query_row(
+                "SELECT parsed, imported_at FROM openapi_specs
+                 WHERE tenant_id = ?1 AND proxy_id = ?2",
+                params![scope.tenant_id(), proxy_id],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .optional()?;
+
+        Ok(match row {
+            Some((parsed, at)) => serde_json::from_str(&parsed).ok().map(|s| (s, at)),
+            None => None,
+        })
+    }
+
+    pub fn delete_spec(&self, scope: &TenantScope, proxy_id: &str) -> Result<(), StoreError> {
+        self.lock().execute(
+            "DELETE FROM openapi_specs WHERE tenant_id = ?1 AND proxy_id = ?2",
+            params![scope.tenant_id(), proxy_id],
+        )?;
+        Ok(())
+    }
+
     /// Per-proxy usage totals. The billing aggregate derives from the same records as the
     /// audit trail, so an invoice and its evidence cannot disagree (section 11.1).
     pub fn usage(&self, scope: &TenantScope, proxy_id: &str) -> Result<Usage, StoreError> {
@@ -932,6 +1005,60 @@ mod tests {
         let grouped = s.would_deny_paths(&a, &id, 10).unwrap();
         assert_eq!(grouped[0], ("GET".into(), "/admin".into(), 2));
         assert_eq!(grouped.len(), 2);
+    }
+
+    fn tiny_spec() -> crate::openapi::Spec {
+        crate::openapi::parse(
+            r#"
+openapi: 3.0.0
+info: { title: Test API, version: "9" }
+paths:
+  /things/{id}: { get: { operationId: getThing } }
+  /things/{id}/secrets: { get: { operationId: getSecret } }
+"#,
+        )
+        .unwrap()
+    }
+
+    #[test]
+    fn an_imported_specification_round_trips() {
+        let s = store();
+        let (a, _) = two_tenants(&s);
+        let id = a_proxy(&s, &a, "p");
+
+        assert!(s.get_spec(&a, &id).unwrap().is_none());
+        s.save_spec(&a, &id, &tiny_spec()).unwrap();
+
+        let (spec, at) = s.get_spec(&a, &id).unwrap().unwrap();
+        assert_eq!(spec.title, "Test API");
+        assert_eq!(spec.operations.len(), 2);
+        assert!(!at.is_empty());
+    }
+
+    #[test]
+    fn reimporting_replaces_rather_than_accumulating() {
+        let s = store();
+        let (a, _) = two_tenants(&s);
+        let id = a_proxy(&s, &a, "p");
+        s.save_spec(&a, &id, &tiny_spec()).unwrap();
+        s.save_spec(&a, &id, &tiny_spec()).unwrap();
+        assert_eq!(s.get_spec(&a, &id).unwrap().unwrap().0.operations.len(), 2);
+    }
+
+    #[test]
+    fn one_tenant_cannot_read_or_replace_anothers_specification() {
+        let s = store();
+        let (a, b) = two_tenants(&s);
+        let id = a_proxy(&s, &a, "p");
+        s.save_spec(&a, &id, &tiny_spec()).unwrap();
+
+        assert!(s.get_spec(&b, &id).unwrap().is_none());
+        assert!(matches!(
+            s.save_spec(&b, &id, &tiny_spec()),
+            Err(StoreError::NotFound)
+        ));
+        // Tenant A's import is untouched.
+        assert!(s.get_spec(&a, &id).unwrap().is_some());
     }
 
     #[test]

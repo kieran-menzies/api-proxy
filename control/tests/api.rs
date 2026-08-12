@@ -301,6 +301,160 @@ async fn a_hostile_path_in_the_audit_log_is_escaped_in_the_console() {
     );
 }
 
+const SPEC: &str = r#"
+openapi: 3.0.3
+info: { title: Demo API, version: "1" }
+paths:
+  /repos/{owner}/{repo}/issues:
+    get:
+      operationId: listIssues
+      parameters:
+        - { name: owner, in: path }
+        - { name: repo, in: path }
+  /repos/{owner}/{repo}/actions/secrets/{name}:
+    get:
+      operationId: getSecret
+      parameters:
+        - { name: owner, in: path }
+        - { name: repo, in: path }
+        - { name: name, in: path }
+"#;
+
+fn admin_cookie(tenant: &str) -> String {
+    format!("cp_admin={ADMIN_TOKEN}; cp_tenant={tenant}")
+}
+
+#[tokio::test]
+async fn importing_a_specification_lists_operations_without_permitting_any() {
+    let h = start().await;
+    let (proxy_id, _) = seed(&h.app, "tenant-a", "p");
+
+    let resp = h
+        .client
+        .post(format!("{}/proxies/{}/openapi", h.url, proxy_id))
+        .header("cookie", admin_cookie("tenant-a"))
+        .header("content-type", "application/x-www-form-urlencoded")
+        .body(format!("spec={}", urlencoding(SPEC)))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), 303);
+
+    let page = h
+        .client
+        .get(format!("{}/proxies/{}/openapi", h.url, proxy_id))
+        .header("cookie", admin_cookie("tenant-a"))
+        .send()
+        .await
+        .unwrap()
+        .text()
+        .await
+        .unwrap();
+
+    assert!(page.contains("Demo API"));
+    assert!(page.contains("/repos/{owner}/{repo}/issues"));
+    // The credential operation is listed but offered as a deny rule, not for approval.
+    assert!(page.contains("Suggested deny rules"));
+    assert!(page.contains("actions/secrets"));
+
+    // Crucially: importing changed no policy. Still the starter version.
+    let scope = h.app.store.scope("tenant-a").unwrap().unwrap();
+    let p = h.app.store.get_proxy(&scope, &proxy_id).unwrap();
+    assert_eq!(p.current_version, 1, "import must not grant anything by itself");
+}
+
+#[tokio::test]
+async fn adding_the_suggested_deny_rules_creates_a_new_policy_version() {
+    let h = start().await;
+    let (proxy_id, _) = seed(&h.app, "tenant-a", "p");
+    let scope = h.app.store.scope("tenant-a").unwrap().unwrap();
+    let spec = api_proxy_control::openapi::parse(SPEC).unwrap();
+    h.app.store.save_spec(&scope, &proxy_id, &spec).unwrap();
+
+    let resp = h
+        .client
+        .post(format!("{}/proxies/{}/openapi/deny", h.url, proxy_id))
+        .header("cookie", admin_cookie("tenant-a"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), 303);
+
+    let p = h.app.store.get_proxy(&scope, &proxy_id).unwrap();
+    assert_eq!(p.current_version, 2);
+
+    // The generated policy denies the secrets path, and still parses in the data plane.
+    let v = h.app.store.get_policy_version(&scope, &proxy_id, 2).unwrap();
+    let policy = api_proxy::policy::Policy::from_yaml(&v.yaml).unwrap();
+    let req = api_proxy::canon::canonicalise(
+        "GET",
+        "/repos/acme/service-a/actions/secrets/DEPLOY_KEY",
+        None,
+        &[],
+        vec![],
+    )
+    .unwrap();
+    let id = api_proxy::policy::ClientIdentity::TokenId("t-agent".into());
+    assert_eq!(
+        policy.decide(&req, &id).outcome,
+        api_proxy::policy::Outcome::Deny
+    );
+}
+
+#[tokio::test]
+async fn one_tenant_cannot_read_or_import_a_specification_for_another() {
+    let h = start().await;
+    let (a_id, _) = seed(&h.app, "tenant-a", "a-proxy");
+    seed(&h.app, "tenant-b", "b-proxy");
+
+    let scope_a = h.app.store.scope("tenant-a").unwrap().unwrap();
+    let spec = api_proxy_control::openapi::parse(SPEC).unwrap();
+    h.app.store.save_spec(&scope_a, &a_id, &spec).unwrap();
+
+    // Scoped to tenant B, tenant A's proxy is simply not there.
+    let resp = h
+        .client
+        .get(format!("{}/proxies/{}/openapi", h.url, a_id))
+        .header("cookie", admin_cookie("tenant-b"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), 404);
+}
+
+#[tokio::test]
+async fn a_malformed_specification_is_rejected_with_a_readable_message() {
+    let h = start().await;
+    let (proxy_id, _) = seed(&h.app, "tenant-a", "p");
+
+    let resp = h
+        .client
+        .post(format!("{}/proxies/{}/openapi", h.url, proxy_id))
+        .header("cookie", admin_cookie("tenant-a"))
+        .header("content-type", "application/x-www-form-urlencoded")
+        .body("spec=not+a+specification")
+        .send()
+        .await
+        .unwrap();
+
+    assert_eq!(resp.status(), 400);
+    let body = resp.text().await.unwrap();
+    assert!(body.contains("does not look like an OpenAPI") || body.contains("could not parse"));
+}
+
+/// Minimal form encoding, to avoid pulling in a dependency for two tests.
+fn urlencoding(s: &str) -> String {
+    s.bytes()
+        .map(|b| match b {
+            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'.' | b'~' => {
+                (b as char).to_string()
+            }
+            b' ' => "+".to_string(),
+            other => format!("%{other:02X}"),
+        })
+        .collect()
+}
+
 /// Small helper so these tests can post JSON without enabling reqwest's `json` feature.
 trait JsonBody {
     fn json_body(self, v: &serde_json::Value) -> Self;

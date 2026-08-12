@@ -18,13 +18,50 @@ already permits.
 cargo build --workspace
 
 ./scripts/demo.sh          # the guardrail: allow, deny, traversal, redaction, audit
-./scripts/demo-control.sh  # the full loop: provision → policy → promotion → enforcement
+./scripts/demo-control.sh  # the full loop: import → policy → promotion → enforcement
 ```
 
 `demo-control.sh` runs a real control plane and a real data plane against a mock upstream
 and walks the whole lifecycle: provision a proxy, fetch and verify its signed policy
 bundle, generate traffic, ship audit back, derive candidate rules, approve them, and
 promote through the modes — with both lifecycle guardrails refusing to be skipped.
+
+## Getting a head start on the ruleset
+
+Most upstreams publish an OpenAPI or Swagger document, already using `{param}` templates —
+the same shape the policy engine matches on. Import one and a ruleset can be drafted before
+any traffic has been observed:
+
+```bash
+api-proxy-control import-openapi --db control.db --tenant acme --proxy github-prod \
+  --url https://example.com/openapi.json --add-deny
+```
+
+The import is a **source of proposals, not of permissions**. A specification says what the
+API offers, not what this workload should be allowed to do — GitHub's declares roughly a
+thousand operations, and allowing all of them would produce a proxy that permits everything
+while appearing to have a policy. So nothing is selected by default, and the console has no
+"allow all".
+
+What *is* automatic is the opposite: operations touching credentials, tokens, keys or auth
+configuration are excluded from approval entirely and proposed as deny rules covering every
+method on the path. That is the part of an import worth automating, because it is the part
+where the specification knows something the operator might not.
+
+Once a proxy has run in learn or dry-run mode, the console cross-references the
+specification against real traffic using the data plane's own template matcher, so you can
+permit what is both *declared* and *actually used*:
+
+```
+credential   GET     /repos/{owner}/{repo}/actions/secrets/{secret_name}  2x
+destructive  DELETE  /repos/{owner}/{repo}/issues/{number}                —
+read         GET     /repos/{owner}/{repo}/issues/{number}                9x
+read         GET     /users/{user_id}/profile                            6x
+```
+
+URL fetching lives in the CLI rather than the console: a web form that fetches arbitrary
+URLs is a request-forgery primitive available to anyone holding console credentials. Remote
+`$ref` pointers are not followed, for the same reason.
 
 ## How a request is handled
 
@@ -99,6 +136,7 @@ proxy/                   data plane
 control/                 control plane
   src/store.rs             persistence with type-enforced tenant scoping (§9)
   src/lifecycle.rs         mode transitions and candidate promotion (§8.3, §8.5, §12)
+  src/openapi.rs           specification import and risk classification (§8.6)
   src/app.rs               console and data-plane API
   src/view.rs              server-rendered HTML
 deploy/                  example config and policy
@@ -111,7 +149,7 @@ scripts/                 runnable demonstrations
 cargo test --workspace
 ```
 
-177 tests. The ones that matter for the product claim are the end-to-end suites: traversal
+211 tests. The ones that matter for the product claim are the end-to-end suites: traversal
 and double-encoding cannot smuggle a request past policy, denied requests never reach the
 upstream, the client's own `Authorization` never reaches the upstream, a credential
 returned by the upstream is redacted before the workload sees it, tampering with an audit
@@ -136,6 +174,7 @@ Built and tested:
 | Control plane: proxies, policy versions, rollback, audit, usage | SQLite; tenant scope required by every query |
 | Console UI | Server-rendered, no build step, output escaped |
 | Audit shipping with fail-closed backpressure | Idempotent on decision id |
+| OpenAPI 3.x / Swagger 2.0 import | Risk classification, deny-rule suggestion, traffic cross-reference |
 | Rate limiting, fail-closed startup, session correlation | |
 | Process hardening (mlock, core dumps, ptrace) | Reports honestly when unavailable |
 | Hardened container images and compose deployment | **Written, never built** — no Docker daemon in the development environment |
@@ -153,6 +192,7 @@ Designed but **not** implemented — do not assume these behaviours exist yet:
 | Bundle refresh while running | Fetched at startup; the proxy shuts down when its bundle expires rather than pulling a new one. |
 | Billing beyond usage counters | Requests and bytes are aggregated per proxy; there is no rating, invoicing, or metering pipeline. |
 | Terraform / IaC | §14 describes the module layout; none of it is written. |
+| Specification-derived parameter constraints | Enum values from the specification are shown to reviewers but not yet offered as one-click constraints; approving from an import currently writes unconstrained rules, which the policy linter then flags. |
 
 ## The load-bearing caveat
 

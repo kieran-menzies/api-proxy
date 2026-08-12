@@ -296,6 +296,87 @@ pub fn apply_candidates(
     Ok(out)
 }
 
+/// Add deny rules covering the given path templates.
+///
+/// Used by specification import for credential-adjacent operations. One deny rule per
+/// path covers every method on it, which is what you want: there is no version of
+/// "read the secret" that is safe to permit.
+pub fn apply_deny_paths(
+    existing_yaml: &str,
+    paths: &[String],
+    version: u64,
+    mode: Mode,
+) -> Result<String, LifecycleError> {
+    let mut doc: serde_yaml_ng::Value = serde_yaml_ng::from_str(existing_yaml)
+        .map_err(|e| LifecycleError::BadExistingPolicy(e.to_string()))?;
+
+    let mut existing_ids: Vec<String> = Vec::new();
+    if let Some(rules) = doc
+        .get("spec")
+        .and_then(|s| s.get("rules"))
+        .and_then(|r| r.as_sequence())
+    {
+        for r in rules {
+            if let Some(id) = r.get("id").and_then(|i| i.as_str()) {
+                existing_ids.push(id.to_string());
+            }
+        }
+    }
+
+    let mut new_rules: Vec<serde_yaml_ng::Value> = Vec::new();
+    for path in paths {
+        let id = format!("deny-{}", rule_id_for("", path).trim_start_matches('-'));
+        // Re-importing a specification should be idempotent rather than an error: skip
+        // deny rules already present instead of refusing the whole import.
+        if existing_ids.contains(&id) {
+            continue;
+        }
+        existing_ids.push(id.clone());
+
+        let rule = RuleDoc {
+            id,
+            subjects: vec!["*".to_string()],
+            methods: Vec::new(),
+            paths: vec![path.clone()],
+            constraints: None,
+            action: "deny".to_string(),
+        };
+        let mut value = serde_yaml_ng::to_value(&rule)
+            .map_err(|e| LifecycleError::Serialisation(e.to_string()))?;
+        // An empty `methods` list would match nothing; absent means "any method".
+        if let Some(m) = value.as_mapping_mut() {
+            m.remove(serde_yaml_ng::Value::from("methods"));
+        }
+        new_rules.push(value);
+    }
+
+    if new_rules.is_empty() {
+        return retarget(existing_yaml, version, mode);
+    }
+
+    {
+        let spec = doc
+            .get_mut("spec")
+            .ok_or(LifecycleError::MalformedStructure)?;
+        let rules = spec
+            .get_mut("rules")
+            .and_then(|r| r.as_sequence_mut())
+            .ok_or(LifecycleError::MalformedStructure)?;
+        // Deny rules are evaluated first regardless of order, but putting them at the
+        // front keeps the document readable.
+        let mut combined = new_rules;
+        combined.extend(rules.iter().cloned());
+        *rules = combined;
+    }
+
+    set_metadata(&mut doc, version, mode)?;
+    let out = serde_yaml_ng::to_string(&doc)
+        .map_err(|e| LifecycleError::Serialisation(e.to_string()))?;
+    api_proxy::policy::Policy::from_yaml(&out)
+        .map_err(|e| LifecycleError::AssemblyProducedInvalidPolicy(e.to_string()))?;
+    Ok(out)
+}
+
 /// Set version and mode on an existing policy document, validating the result.
 pub fn retarget(existing_yaml: &str, version: u64, mode: Mode) -> Result<String, LifecycleError> {
     let mut doc: serde_yaml_ng::Value = serde_yaml_ng::from_str(existing_yaml)
@@ -553,6 +634,53 @@ mod tests {
         }];
         let out = apply_candidates(&base_policy(), &approved, 2, Mode::DryRun).unwrap();
         assert!(api_proxy::policy::Policy::from_yaml(&out).is_ok());
+    }
+
+    #[test]
+    fn imported_deny_paths_become_deny_rules_that_win() {
+        use api_proxy::canon::canonicalise;
+        use api_proxy::policy::{ClientIdentity, Outcome, Policy};
+
+        // Allow the whole repo tree, then deny the secrets subtree beneath it.
+        let allowed = apply_candidates(
+            &base_policy(),
+            &[ApprovedCandidate {
+                method: "GET".into(),
+                template: "/repos/{owner}/{repo}/actions/secrets/{name}".into(),
+                path_params: BTreeMap::new(),
+                subjects: vec!["agent".into()],
+            }],
+            2,
+            Mode::Enforce,
+        )
+        .unwrap();
+
+        let denied = apply_deny_paths(
+            &allowed,
+            &["/repos/{owner}/{repo}/actions/secrets/{name}".to_string()],
+            3,
+            Mode::Enforce,
+        )
+        .unwrap();
+
+        let policy = Policy::from_yaml(&denied).unwrap();
+        let id = ClientIdentity::TokenId("t-agent".into());
+        let req = canonicalise("GET", "/repos/a/b/actions/secrets/K", None, &[], vec![]).unwrap();
+
+        // Deny takes precedence even though an allow rule matches the same path.
+        assert_eq!(policy.decide(&req, &id).outcome, Outcome::Deny);
+    }
+
+    #[test]
+    fn reimporting_the_same_deny_paths_is_idempotent() {
+        let once =
+            apply_deny_paths(&base_policy(), &["/a/{b}/secrets".to_string()], 2, Mode::Learn)
+                .unwrap();
+        let twice =
+            apply_deny_paths(&once, &["/a/{b}/secrets".to_string()], 3, Mode::Learn).unwrap();
+        let p = api_proxy::policy::Policy::from_yaml(&twice).unwrap();
+        // Starter deny rule plus one imported deny rule, not two.
+        assert_eq!(p.spec.rules.len(), 2);
     }
 
     #[test]

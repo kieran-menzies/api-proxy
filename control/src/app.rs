@@ -20,7 +20,7 @@ use axum::response::{Html, IntoResponse, Redirect, Response};
 use axum::routing::{get, post};
 use axum::{Form, Json, Router};
 use ed25519_dalek::SigningKey;
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::fmt::Write as _;
 use std::sync::Arc;
 
@@ -51,6 +51,17 @@ pub fn router(app: Arc<App>) -> Router {
         .route("/proxies/:id/policy", get(policy_page))
         .route("/proxies/:id/rollback", post(rollback))
         .route("/proxies/:id/audit", get(audit_page))
+        .route(
+            "/proxies/:id/openapi",
+            get(openapi_page).post(openapi_import).layer(
+                // Published specifications are large: GitHub's runs to tens of megabytes,
+                // well past axum's 2 MB default body limit.
+                axum::extract::DefaultBodyLimit::max(48 * 1024 * 1024),
+            ),
+        )
+        .route("/proxies/:id/openapi/approve", post(openapi_approve))
+        .route("/proxies/:id/openapi/deny", post(openapi_deny))
+        .route("/proxies/:id/openapi/forget", post(openapi_forget))
         .route("/api/v1/proxies/:id/bundle", get(api_bundle))
         .route("/api/v1/proxies/:id/audit", post(api_ingest_audit))
         .with_state(app)
@@ -1136,4 +1147,512 @@ async fn api_ingest_audit(
             (StatusCode::INTERNAL_SERVER_ERROR, "ingest failed").into_response()
         }
     }
+}
+
+// --- OpenAPI import ---------------------------------------------------------
+
+/// How many requests have been seen against each specification path.
+///
+/// Reuses the data plane's own template matcher, so "observed" means exactly what the
+/// policy engine would consider a match rather than an approximation of it.
+fn observed_counts(
+    app: &App,
+    scope: &TenantScope,
+    proxy_id: &str,
+    spec: &crate::openapi::Spec,
+) -> HashMap<String, i64> {
+    let mut out: HashMap<String, i64> = HashMap::new();
+
+    // Bounded: a large specification against a busy proxy should not turn a page render
+    // into a long scan. Coverage is a hint for reviewers, not an accounting figure.
+    if spec.operations.len() > 800 {
+        return out;
+    }
+    let Ok(rows) = app.store.list_audit(scope, proxy_id, 4000) else {
+        return out;
+    };
+
+    // Collapse to distinct (method, path) so repeated traffic costs one match, not one
+    // per request.
+    let mut distinct: HashMap<(String, String), i64> = HashMap::new();
+    for r in &rows {
+        *distinct.entry((r.method.clone(), r.path.clone())).or_insert(0) += 1;
+    }
+
+    for op in &spec.operations {
+        let Ok(template) = api_proxy::policy::PathTemplate::parse(&op.path) else {
+            continue;
+        };
+        let mut hits = 0i64;
+        for ((method, path), n) in &distinct {
+            if method != &op.method {
+                continue;
+            }
+            let segments: Vec<String> = path
+                .trim_matches('/')
+                .split('/')
+                .filter(|s| !s.is_empty())
+                .map(String::from)
+                .collect();
+            if template.match_path(&segments).is_some() {
+                hits += n;
+            }
+        }
+        if hits > 0 {
+            out.insert(format!("{} {}", op.method, op.path), hits);
+        }
+    }
+    out
+}
+
+fn import_form_html(id: &str) -> String {
+    format!(
+        r#"<h2>Import a specification</h2>
+        <div class="panel"><form method="post" action="/proxies/{id}/openapi">
+          <label for="spec">Paste an OpenAPI 3.x or Swagger 2.0 document (JSON or YAML)</label>
+          <textarea id="spec" name="spec" rows="10" placeholder="openapi: 3.0.3"></textarea>
+          <p style="margin-top:16px"><button class="primary" type="submit">Import</button></p>
+        </form></div>
+        <div class="note">The console takes a pasted document rather than fetching a URL.
+        A web form that fetches arbitrary URLs is a request-forgery primitive reachable by
+        anyone holding the admin token. To pull a specification from a URL, use
+        <code>api-proxy-control import-openapi --url</code>, which is a deliberate action
+        taken on the control plane host.</div>"#,
+        id = esc(id)
+    )
+}
+
+async fn openapi_page(
+    State(app): State<Arc<App>>,
+    headers: HeaderMap,
+    Path(id): Path<String>,
+    axum::extract::Query(q): axum::extract::Query<HashMap<String, String>>,
+) -> Response {
+    let Some(scope) = scope_of(&app, &headers) else {
+        return Redirect::to("/login").into_response();
+    };
+    let p = match app.store.get_proxy(&scope, &id) {
+        Ok(p) => p,
+        Err(e) => return store_err(e),
+    };
+
+    let import_form = import_form_html(&id);
+
+    let Some((spec, imported_at)) = (match app.store.get_spec(&scope, &id) {
+        Ok(s) => s,
+        Err(e) => return store_err(e),
+    }) else {
+        let body = format!(
+            r#"<h1>API specification</h1>
+            <p class="sub">{} · no specification imported yet.</p>
+            <div class="note">Importing the upstream's specification gives you every path
+            and method it offers up front, so a ruleset can be drafted before any traffic
+            has been observed. A specification describes what the API <em>offers</em>, not
+            what this workload <em>should</em> be allowed to do, so nothing is approved
+            automatically.</div>
+            {import_form}
+            <p><a class="btn" href="/proxies/{}">Back</a></p>"#,
+            esc(&p.name),
+            esc(&id)
+        );
+        return Html(view::page("API specification", Some(scope.tenant_id()), &body))
+            .into_response();
+    };
+
+    let observed = observed_counts(&app, &scope, &id, &spec);
+
+    // Filters, so a thousand-operation specification stays reviewable.
+    let want_risk = q.get("risk").map(|s| s.as_str()).unwrap_or("");
+    let want_tag = q.get("tag").map(|s| s.as_str()).unwrap_or("");
+    let search = q.get("q").map(|s| s.to_ascii_lowercase()).unwrap_or_default();
+    let only_observed = q.get("observed").map(|s| s == "1").unwrap_or(false);
+
+    let filtered: Vec<&crate::openapi::Operation> = spec
+        .operations
+        .iter()
+        .filter(|o| want_risk.is_empty() || o.risk.as_str() == want_risk)
+        .filter(|o| want_tag.is_empty() || o.tags.iter().any(|t| t == want_tag))
+        .filter(|o| {
+            search.is_empty()
+                || o.path.to_ascii_lowercase().contains(&search)
+                || o.operation_id
+                    .as_deref()
+                    .unwrap_or("")
+                    .to_ascii_lowercase()
+                    .contains(&search)
+        })
+        .filter(|o| !only_observed || observed.contains_key(&format!("{} {}", o.method, o.path)))
+        .collect();
+
+    const PAGE: usize = 250;
+
+    let mut counts: BTreeMap<&str, usize> = BTreeMap::new();
+    for o in &spec.operations {
+        *counts.entry(o.risk.as_str()).or_insert(0) += 1;
+    }
+    let mut tags: BTreeSet<String> = BTreeSet::new();
+    for o in &spec.operations {
+        for t in &o.tags {
+            tags.insert(t.clone());
+        }
+    }
+
+    let mut warnings = String::new();
+    for w in &spec.warnings {
+        warnings.push_str(&view::banner("warn", w));
+    }
+    if let Some(m) = crate::openapi::prefix_mismatch(&spec, &p.upstream_base_url) {
+        warnings.push_str(&view::banner("bad", &m));
+    }
+
+    let deny_paths = crate::openapi::suggested_deny_paths(&spec);
+    let deny_block = if deny_paths.is_empty() {
+        String::new()
+    } else {
+        let list: String = deny_paths
+            .iter()
+            .take(25)
+            .map(|p| format!("<div class=\"mono\">{}</div>", esc(p)))
+            .collect();
+        format!(
+            r#"<h2>Suggested deny rules</h2>
+            <div class="panel">
+              <p class="muted" style="margin-top:0">{n} path(s) touch credentials, tokens
+              or auth configuration. Adding these as deny rules is the highest-value part
+              of an import: they are the operations that would hand an agent the keys this
+              proxy exists to withhold.</p>
+              {list}
+              <form method="post" action="/proxies/{id}/openapi/deny" style="margin-top:14px">
+                <button class="primary" type="submit">Add {n} deny rule(s)</button>
+              </form>
+            </div>"#,
+            n = deny_paths.len(),
+            list = list,
+            id = esc(&id),
+        )
+    };
+
+    let mut rows = String::new();
+    for (i, o) in filtered.iter().take(PAGE).enumerate() {
+        let key = format!("{} {}", o.method, o.path);
+        let seen = observed.get(&key).copied().unwrap_or(0);
+        let seen_cell = if seen > 0 {
+            format!(r#"<span class="tag enforce">{seen}x</span>"#)
+        } else {
+            r#"<span class="muted">—</span>"#.to_string()
+        };
+
+        let select = if o.is_selectable() {
+            format!(
+                r#"<input type="checkbox" name="sel.{i}" value="on" style="width:auto"><input type="hidden" name="m.{i}" value="{m}"><input type="hidden" name="t.{i}" value="{t}">"#,
+                i = i,
+                m = esc(&o.method),
+                t = esc(&o.path)
+            )
+        } else if o.risk == crate::openapi::Risk::CredentialAdjacent {
+            r#"<span class="muted" title="credential endpoint">—</span>"#.to_string()
+        } else {
+            r#"<span class="muted" title="cannot be expressed as a rule">—</span>"#.to_string()
+        };
+
+        let mut notes = String::new();
+        if o.deprecated {
+            notes.push_str(r#"<div class="caution">deprecated</div>"#);
+        }
+        for issue in &o.issues {
+            notes.push_str(&format!(r#"<div class="caution">{}</div>"#, esc(issue)));
+        }
+        if !o.scopes.is_empty() {
+            notes.push_str(&format!(
+                r#"<div class="muted">scopes: {}</div>"#,
+                esc(&o.scopes.join(", "))
+            ));
+        }
+        for prm in &o.path_params {
+            if !prm.enum_values.is_empty() {
+                notes.push_str(&format!(
+                    r#"<div class="muted">{}: {}</div>"#,
+                    esc(&prm.name),
+                    esc(&prm.enum_values.join(" | "))
+                ));
+            }
+        }
+
+        rows.push_str(&format!(
+            r#"<tr><td>{select}</td><td><span class="tag {risk}">{risk}</span></td><td class="mono">{method}</td><td class="mono">{path}{notes}</td><td>{seen_cell}</td></tr>"#,
+            select = select,
+            risk = esc(o.risk.as_str()),
+            method = esc(&o.method),
+            path = esc(&o.path),
+            notes = notes,
+            seen_cell = seen_cell,
+        ));
+    }
+
+    let shown = filtered.iter().take(PAGE).count();
+
+    let table = if rows.is_empty() {
+        r#"<p class="muted">No operations match these filters.</p>"#.to_string()
+    } else {
+        format!(
+            r#"<form method="post" action="/proxies/{id}/openapi/approve">
+              <table><thead><tr><th></th><th>Risk</th><th>Method</th><th>Path</th><th>Observed</th></tr></thead>
+              <tbody>{rows}</tbody></table>
+              <p style="margin-top:16px"><button class="primary" type="submit">Approve selected as allow rules</button></p>
+            </form>"#,
+            id = esc(&id),
+            rows = rows,
+        )
+    };
+
+    let tag_options: String = tags
+        .iter()
+        .map(|t| {
+            format!(
+                r#"<option value="{v}"{sel}>{v}</option>"#,
+                v = esc(t),
+                sel = if want_tag == t { " selected" } else { "" }
+            )
+        })
+        .collect();
+
+    let body = format!(
+        r#"<h1>API specification</h1>
+        <p class="sub">{title} {ver} · {fmt} · {n} operations · imported {at}</p>
+        {warnings}
+        <div class="panel"><div class="row">
+          <div><div class="stat">{read}<small>Read</small></div></div>
+          <div><div class="stat">{write}<small>Write</small></div></div>
+          <div><div class="stat">{destructive}<small>Destructive</small></div></div>
+          <div><div class="stat">{credential}<small>Credential</small></div></div>
+        </div></div>
+        <div class="note warn">A specification lists everything the API offers. Approving
+        all of it would produce a proxy that permits everything while appearing to have a
+        policy. Approve the operations this workload actually needs — the
+        <strong>Observed</strong> column shows which ones it has genuinely used.</div>
+        {deny_block}
+        <h2>Operations</h2>
+        <div class="panel"><form method="get" action="/proxies/{id}/openapi">
+          <div class="row">
+            <div><label for="q">Search path or operation id</label>
+              <input type="text" id="q" name="q" value="{q}"></div>
+            <div><label for="risk">Risk</label>
+              <select id="risk" name="risk">
+                <option value="">any</option>
+                <option value="read"{r_read}>read</option>
+                <option value="write"{r_write}>write</option>
+                <option value="destructive"{r_destr}>destructive</option>
+                <option value="credential"{r_cred}>credential</option>
+              </select></div>
+            <div><label for="tag">Tag</label>
+              <select id="tag" name="tag"><option value="">any</option>{tag_options}</select></div>
+            <div><label for="observed">Observed</label>
+              <select id="observed" name="observed">
+                <option value="">all</option>
+                <option value="1"{obs}>only operations seen in traffic</option>
+              </select></div>
+          </div>
+          <p style="margin-top:14px"><button type="submit">Filter</button></p>
+        </form></div>
+        <p class="muted">Showing {shown} of {matched} matching operation(s).</p>
+        {table}
+        {import_form}
+        <div class="panel"><form method="post" action="/proxies/{id}/openapi/forget">
+          <button type="submit">Forget this specification</button>
+        </form></div>
+        <p><a class="btn" href="/proxies/{id}">Back</a></p>"#,
+        title = esc(&spec.title),
+        ver = esc(&spec.version),
+        fmt = esc(&spec.format),
+        n = spec.operations.len(),
+        at = esc(&imported_at),
+        warnings = warnings,
+        read = counts.get("read").copied().unwrap_or(0),
+        write = counts.get("write").copied().unwrap_or(0),
+        destructive = counts.get("destructive").copied().unwrap_or(0),
+        credential = counts.get("credential").copied().unwrap_or(0),
+        deny_block = deny_block,
+        q = esc(q.get("q").map(|s| s.as_str()).unwrap_or("")),
+        r_read = if want_risk == "read" { " selected" } else { "" },
+        r_write = if want_risk == "write" { " selected" } else { "" },
+        r_destr = if want_risk == "destructive" { " selected" } else { "" },
+        r_cred = if want_risk == "credential" { " selected" } else { "" },
+        tag_options = tag_options,
+        obs = if only_observed { " selected" } else { "" },
+        shown = shown,
+        matched = filtered.len(),
+        table = table,
+        import_form = import_form,
+        id = esc(&id),
+    );
+
+    Html(view::page("API specification", Some(scope.tenant_id()), &body)).into_response()
+}
+
+#[derive(serde::Deserialize)]
+struct SpecForm {
+    spec: String,
+}
+
+async fn openapi_import(
+    State(app): State<Arc<App>>,
+    headers: HeaderMap,
+    Path(id): Path<String>,
+    Form(f): Form<SpecForm>,
+) -> Response {
+    let Some(scope) = scope_of(&app, &headers) else {
+        return Redirect::to("/login").into_response();
+    };
+    if app.store.get_proxy(&scope, &id).is_err() {
+        return err_page(StatusCode::NOT_FOUND, "Not found.");
+    }
+    if f.spec.trim().is_empty() {
+        return err_page(StatusCode::BAD_REQUEST, "No specification was supplied.");
+    }
+
+    let spec = match crate::openapi::parse(&f.spec) {
+        Ok(s) => s,
+        Err(e) => return err_page(StatusCode::BAD_REQUEST, &e.to_string()),
+    };
+    if let Err(e) = app.store.save_spec(&scope, &id, &spec) {
+        return store_err(e);
+    }
+    Redirect::to(&format!("/proxies/{id}/openapi")).into_response()
+}
+
+async fn openapi_forget(
+    State(app): State<Arc<App>>,
+    headers: HeaderMap,
+    Path(id): Path<String>,
+) -> Response {
+    let Some(scope) = scope_of(&app, &headers) else {
+        return Redirect::to("/login").into_response();
+    };
+    if let Err(e) = app.store.delete_spec(&scope, &id) {
+        return store_err(e);
+    }
+    Redirect::to(&format!("/proxies/{id}/openapi")).into_response()
+}
+
+async fn openapi_approve(
+    State(app): State<Arc<App>>,
+    headers: HeaderMap,
+    Path(id): Path<String>,
+    Form(form): Form<HashMap<String, String>>,
+) -> Response {
+    let Some(scope) = scope_of(&app, &headers) else {
+        return Redirect::to("/login").into_response();
+    };
+    let p = match app.store.get_proxy(&scope, &id) {
+        Ok(p) => p,
+        Err(e) => return store_err(e),
+    };
+
+    let mut approved: Vec<ApprovedCandidate> = Vec::new();
+    for key in form.keys().filter(|k| k.starts_with("sel.")) {
+        let idx = &key[4..];
+        let (Some(method), Some(template)) =
+            (form.get(&format!("m.{idx}")), form.get(&format!("t.{idx}")))
+        else {
+            continue;
+        };
+        approved.push(ApprovedCandidate {
+            method: method.clone(),
+            template: template.clone(),
+            path_params: BTreeMap::new(),
+            subjects: vec!["agent".to_string()],
+        });
+    }
+
+    if approved.is_empty() {
+        return err_page(StatusCode::BAD_REQUEST, "No operations were selected.");
+    }
+
+    let current = match app.store.get_policy_version(&scope, &id, p.current_version) {
+        Ok(v) => v,
+        Err(e) => return store_err(e),
+    };
+    let mode = Mode::parse(&p.mode).unwrap_or(Mode::Learn);
+    let next = p.current_version as u64 + 1;
+
+    let yaml = match lifecycle::apply_candidates(&current.yaml, &approved, next, mode) {
+        Ok(y) => y,
+        Err(e) => return err_page(StatusCode::BAD_REQUEST, &e.to_string()),
+    };
+    let v = match app.store.add_policy_version(
+        &scope,
+        &id,
+        &yaml,
+        mode.as_str(),
+        "console",
+        Some(&format!(
+            "approved {} operation(s) from the imported specification",
+            approved.len()
+        )),
+    ) {
+        Ok(v) => v,
+        Err(e) => return store_err(e),
+    };
+    if let Err(e) = app.store.set_current_version(&scope, &id, v) {
+        return store_err(e);
+    }
+    Redirect::to(&format!("/proxies/{id}/policy")).into_response()
+}
+
+async fn openapi_deny(
+    State(app): State<Arc<App>>,
+    headers: HeaderMap,
+    Path(id): Path<String>,
+) -> Response {
+    let Some(scope) = scope_of(&app, &headers) else {
+        return Redirect::to("/login").into_response();
+    };
+    let p = match app.store.get_proxy(&scope, &id) {
+        Ok(p) => p,
+        Err(e) => return store_err(e),
+    };
+    let Some((spec, _)) = (match app.store.get_spec(&scope, &id) {
+        Ok(s) => s,
+        Err(e) => return store_err(e),
+    }) else {
+        return err_page(StatusCode::BAD_REQUEST, "No specification has been imported.");
+    };
+
+    let paths = crate::openapi::suggested_deny_paths(&spec);
+    if paths.is_empty() {
+        return err_page(
+            StatusCode::BAD_REQUEST,
+            "The specification declares no credential-adjacent operations.",
+        );
+    }
+
+    let current = match app.store.get_policy_version(&scope, &id, p.current_version) {
+        Ok(v) => v,
+        Err(e) => return store_err(e),
+    };
+    let mode = Mode::parse(&p.mode).unwrap_or(Mode::Learn);
+    let next = p.current_version as u64 + 1;
+
+    let yaml = match lifecycle::apply_deny_paths(&current.yaml, &paths, next, mode) {
+        Ok(y) => y,
+        Err(e) => return err_page(StatusCode::BAD_REQUEST, &e.to_string()),
+    };
+    let v = match app.store.add_policy_version(
+        &scope,
+        &id,
+        &yaml,
+        mode.as_str(),
+        "console",
+        Some(&format!(
+            "added {} deny rule(s) from the imported specification",
+            paths.len()
+        )),
+    ) {
+        Ok(v) => v,
+        Err(e) => return store_err(e),
+    };
+    if let Err(e) = app.store.set_current_version(&scope, &id, v) {
+        return store_err(e);
+    }
+    Redirect::to(&format!("/proxies/{id}/policy")).into_response()
 }

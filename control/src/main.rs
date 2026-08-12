@@ -15,6 +15,8 @@ fn usage() -> ! {
   api-proxy-control serve  [--db <path>] [--listen <addr>] [--bundle-ttl <secs>]
   api-proxy-control provision --db <path> --tenant <id> --proxy <name> \\
                            --upstream <url> [--tenant-name <name>]
+  api-proxy-control import-openapi --db <path> --tenant <id> --proxy <name> \\
+                           (--file <path> | --url <https-url>) [--add-deny]
   api-proxy-control keygen
   api-proxy-control sign   --policy <path> --tenant <id> --proxy <name> \\
                            --version <n> [--ttl <secs>]
@@ -35,7 +37,10 @@ fn arg(args: &[String], name: &str) -> Option<String> {
 
 #[tokio::main]
 async fn main() -> anyhow::Result<()> {
+        // Logs go to stderr so stdout carries only machine-readable output: the JSON
+        // printed by `provision` and `import-openapi` is meant to be piped.
     tracing_subscriber::fmt()
+        .with_writer(std::io::stderr)
         .with_env_filter(
             tracing_subscriber::EnvFilter::try_from_default_env().unwrap_or_else(|_| "info".into()),
         )
@@ -135,6 +140,113 @@ async fn main() -> anyhow::Result<()> {
                     "enrolToken": created.enrol_token,
                     "clientToken": client_token,
                     "policyPublicKeyHex": hex::encode(signing.verifying_key().to_bytes()),
+                }))?
+            );
+            Ok(())
+        }
+
+        // Import an upstream's published specification. `--url` lives here rather than in
+        // the console: a web form that fetches arbitrary URLs is a request-forgery
+        // primitive reachable by anyone holding the admin token, whereas running this is
+        // a deliberate act on the control plane host.
+        "import-openapi" => {
+            let (Some(db), Some(tenant), Some(proxy)) = (
+                arg(&args, "--db"),
+                arg(&args, "--tenant"),
+                arg(&args, "--proxy"),
+            ) else {
+                usage()
+            };
+
+            let text = match (arg(&args, "--file"), arg(&args, "--url")) {
+                (Some(_), Some(_)) => anyhow::bail!("pass either --file or --url, not both"),
+                (Some(path), None) => std::fs::read_to_string(&path)
+                    .map_err(|e| anyhow::anyhow!("cannot read {path}: {e}"))?,
+                (None, Some(url)) => {
+                    if !url.starts_with("https://") {
+                        anyhow::bail!("--url must be https");
+                    }
+                    let client = reqwest::Client::builder()
+                        .timeout(std::time::Duration::from_secs(60))
+                        .build()?;
+                    let resp = client.get(&url).send().await?;
+                    if !resp.status().is_success() {
+                        anyhow::bail!("fetching the specification returned {}", resp.status());
+                    }
+                    resp.text().await?
+                }
+                (None, None) => usage(),
+            };
+
+            let spec = api_proxy_control::openapi::parse(&text)?;
+
+            let store = Store::open(&db)?;
+            let scope = store
+                .scope(&tenant)?
+                .ok_or_else(|| anyhow::anyhow!("no such tenant `{tenant}`"))?;
+            let target = store
+                .list_proxies(&scope)?
+                .into_iter()
+                .find(|p| p.name == proxy)
+                .ok_or_else(|| anyhow::anyhow!("no proxy named `{proxy}` in tenant `{tenant}`"))?;
+
+            if let Some(m) = api_proxy_control::openapi::prefix_mismatch(&spec, &target.upstream_base_url) {
+                // Not fatal: the operator may be importing a specification whose server
+                // block is simply wrong. But silently writing rules that cannot match is
+                // the worst outcome, so it is said loudly.
+                tracing::warn!("{m}");
+            }
+            for w in &spec.warnings {
+                tracing::warn!("{w}");
+            }
+
+            store.save_spec(&scope, &target.id, &spec)?;
+
+            let deny_paths = api_proxy_control::openapi::suggested_deny_paths(&spec);
+            let mut added_deny = 0usize;
+            if args.iter().any(|a| a == "--add-deny") && !deny_paths.is_empty() {
+                let current = store.get_policy_version(&scope, &target.id, target.current_version)?;
+                let mode = api_proxy_control::lifecycle::Mode::parse(&target.mode)
+                    .unwrap_or(api_proxy_control::lifecycle::Mode::Learn);
+                let next = target.current_version as u64 + 1;
+                let yaml = api_proxy_control::lifecycle::apply_deny_paths(
+                    &current.yaml,
+                    &deny_paths,
+                    next,
+                    mode,
+                )?;
+                let v = store.add_policy_version(
+                    &scope,
+                    &target.id,
+                    &yaml,
+                    mode.as_str(),
+                    "import-openapi",
+                    Some(&format!("added {} deny rule(s) from specification", deny_paths.len())),
+                )?;
+                store.set_current_version(&scope, &target.id, v)?;
+                added_deny = deny_paths.len();
+            }
+
+            let by_risk = |r: api_proxy_control::openapi::Risk| {
+                spec.operations.iter().filter(|o| o.risk == r).count()
+            };
+            println!(
+                "{}",
+                serde_json::to_string_pretty(&serde_json::json!({
+                    "title": spec.title,
+                    "specVersion": spec.version,
+                    "format": spec.format,
+                    "serverPrefix": spec.server_prefix,
+                    "operations": spec.operations.len(),
+                    "read": by_risk(api_proxy_control::openapi::Risk::Read),
+                    "write": by_risk(api_proxy_control::openapi::Risk::Write),
+                    "destructive": by_risk(api_proxy_control::openapi::Risk::Destructive),
+                    "credentialAdjacent": by_risk(api_proxy_control::openapi::Risk::CredentialAdjacent),
+                    "suggestedDenyPaths": deny_paths,
+                    "denyRulesAdded": added_deny,
+                    "warnings": spec.warnings,
+                    "note": "Operations are proposals. Approve the ones this workload needs \
+                             in the console; nothing is allowed automatically.",
                 }))?
             );
             Ok(())
